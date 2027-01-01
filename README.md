@@ -15,8 +15,9 @@ that left the system in a half-broken state.
 - **[`driver-install.sh`](driver-install.sh)** — wrapper around the upstream
   NVIDIA `.run` installer. Auto-detects the .run file, generates and
   enrols a Machine Owner Key for Secure Boot, picks open vs. proprietary
-  kernel modules based on GPU generation, and guides you through dropping
-  to a TTY before swapping the running driver.
+  kernel modules based on GPU generation, test-builds the new driver before
+  removing the old one, and guides you through dropping to a TTY
+  before swapping the running driver.
 
 - **[`fix_nvidia_gui_v2.sh`](fix_nvidia_gui_v2.sh)** — swaps Ubuntu's
   apt-shipped `nvidia-settings` and matching `libnvidia-gtk{2,3}` for the
@@ -44,10 +45,11 @@ Cleanup of an old NVIDIA / CUDA install:
 # Audit only — show what would be removed, change nothing.
 sudo ./safe_clean_nvidia.sh --dry-run
 
-# Real purge, interactive (asks to reboot at the end).
+# Real purge. Asks before removing anything and before rebooting. It closes the
+# desktop, so run it over SSH or from a text console (Ctrl+Alt+F3).
 sudo ./safe_clean_nvidia.sh
 
-# Non-interactive, also bring nouveau back.
+# No questions and no reboot, also bring nouveau back.
 sudo ./safe_clean_nvidia.sh --yes --restore-nouveau
 ```
 

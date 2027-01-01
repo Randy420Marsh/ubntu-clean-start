@@ -149,8 +149,8 @@ do_status() {
 
 do_install() {
   local run_file version
-  run_file=$(find_run_file "${1:-}")
-  version=$(parse_version "$run_file")
+  run_file=$(find_run_file "${1:-}") || exit 1
+  version=$(parse_version "$run_file") || exit 1
   log "Driver: $run_file (version $version)"
 
   log "Phase 1: extracting installer payload..."

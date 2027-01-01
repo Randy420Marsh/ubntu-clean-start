@@ -18,6 +18,8 @@
 #   * Detects GPU generation and warns before passing
 #     --kernel-module-type=open on hardware that does not support it
 #     (Maxwell, Pascal — i.e. GTX 9xx / GTX 10xx).
+#   * Checks the installer, and test-builds its kernel modules, before the
+#     driver you have now is removed.
 #   * TTY-safe prompts, no `set -e` foot-gun with `read`.
 #   * Tells the user how to boot to terminal-only mode (the equivalent of
 #     old runlevel 3) via GRUB *and* via `systemctl set-default`, so they
@@ -91,7 +93,7 @@ for arg in "$@"; do
     --skip-isolate) SKIP_ISOLATE=1 ;;
     --setup-mok)    SETUP_MOK_ONLY=1 ;;
     -h|--help)
-      sed -n '2,40p' "$0"; exit 0 ;;
+      sed -n '2,34p' "$0"; exit 0 ;;
     -*)
       die "Unknown flag: $arg" ;;
     *)
@@ -224,29 +226,94 @@ if [ "$SETUP_MOK_ONLY" -eq 1 ]; then
 fi
 
 # ---------- GPU generation check ------------------------------------------
+#
+# Uses PCI device IDs, not names: names come from a local database that often
+# does not know new cards. IDs are from the supported-GPU list in
+# https://github.com/NVIDIA/open-gpu-kernel-modules
+#   below 0x1e00   Volta, Pascal and older: closed modules only
+#   0x1e00-0x28ff  Turing to Ada: both work, NVIDIA recommends open
+#   0x2900 and up  Blackwell (RTX 50xx) and newer: open modules only
 
-if [ -z "$MODULE_TYPE" ]; then
-  gpu_line=$(lspci 2>/dev/null \
-    | grep -iE 'vga|3d controller|display controller' \
-    | grep -i 'nvidia' \
-    | head -1)
-  if [ -z "$gpu_line" ]; then
-    warn "No NVIDIA GPU detected via lspci. Defaulting to closed (proprietary) modules."
-    MODULE_TYPE=proprietary
-  else
-    log "Detected GPU: $gpu_line"
-    # Turing (TU1xx, RTX 20xx / GTX 16xx) and newer support open modules.
-    # Pascal (GP1xx, GTX 10xx) and older do NOT.
-    if echo "$gpu_line" | grep -qiE 'RTX|GTX 16[0-9]{2}|TU[0-9]|GA[0-9]|AD[0-9]|GH[0-9]|H100|A100|L4|L40'; then
-      MODULE_TYPE=open
-    else
-      MODULE_TYPE=proprietary
-      warn "Your GPU appears to be Pascal or older. Open kernel modules are"
-      warn "NOT supported on Pascal/Maxwell/Kepler. Falling back to closed."
-    fi
-  fi
-fi
+# Prints the device ID of every NVIDIA display device, one per line.
+nvidia_gpu_ids() {
+  local dev
+  for dev in "${1:-/sys/bus/pci/devices}"/*; do
+    [ "$(cat "$dev/vendor" 2>/dev/null)" = 0x10de ] || continue
+    case "$(cat "$dev/class" 2>/dev/null)" in
+      0x03*) cat "$dev/device" ;;
+    esac
+  done
+}
+
+# Reads device IDs; prints "open", "open-only", "closed-only", "mixed" or "none".
+module_support() {
+  local id old=0 both=0 new=0
+  while read -r id; do
+    if   (( id < 0x1e00 )); then old=1
+    elif (( id < 0x2900 )); then both=1
+    else new=1; fi
+  done
+  if   (( old && (both || new) )); then echo mixed
+  elif (( old ));  then echo closed-only
+  elif (( new ));  then echo open-only
+  elif (( both )); then echo open
+  else echo none; fi
+}
+
+gpu_ids=$(nvidia_gpu_ids)
+support=$(module_support < <(printf '%s' "${gpu_ids:+$gpu_ids$'\n'}"))
+log "NVIDIA GPU device IDs: ${gpu_ids:-none found}"
+case "$support:$MODULE_TYPE" in
+  open-only:proprietary)
+    die "This GPU only works with the open kernel modules. Rerun without --proprietary." ;;
+  closed-only:open)
+    die "This GPU is older than Turing and only works with the closed modules. Rerun without --open." ;;
+  open:|open-only:) MODULE_TYPE=open ;;
+  closed-only:)     MODULE_TYPE=proprietary ;;
+  mixed:)
+    die "Found both older and newer NVIDIA GPUs. Choose --open or --proprietary yourself." ;;
+  none:)
+    die "No NVIDIA GPU found, so nothing was changed. To install anyway, pass --open or --proprietary." ;;
+esac
 log "Kernel module type: $MODULE_TYPE"
+
+# ---------- check the new driver before removing the old one --------------
+
+WORK_DIR=$(mktemp -d -t nvidia_check.XXXXXX) || die "Could not create a temporary directory."
+trap 'rm -rf "$WORK_DIR"' EXIT
+
+check_new_driver() {
+  local missing=() tool src
+  for tool in make gcc dkms; do
+    command -v "$tool" >/dev/null 2>&1 || missing+=( "$tool" )
+  done
+  [ -e "/lib/modules/$(uname -r)/build" ] || missing+=( "linux-headers-$(uname -r)" )
+  if [ ${#missing[@]} -gt 0 ]; then
+    die "Needed to build the driver but not installed. Nothing was changed. Run:
+    sudo apt install ${missing[*]}"
+  fi
+
+  log "Unpacking the installer to check it..."
+  sh "$RUN_FILE" --extract-only --target "$WORK_DIR/payload" >/dev/null \
+    || die "The installer could not be unpacked; download it again. Nothing was changed."
+
+  src="$WORK_DIR/payload/kernel"
+  [ "$MODULE_TYPE" = open ] && src="$WORK_DIR/payload/kernel-open"
+  [ -d "$src" ] || die "This installer has no $MODULE_TYPE kernel modules. Nothing was changed."
+
+  log "Test-building the modules for kernel $(uname -r) (can take a few minutes)..."
+  if make -C "$src" -j"$(nproc)" modules >"$WORK_DIR/build.log" 2>&1; then
+    log "Test build succeeded."
+    return 0
+  fi
+  cp "$WORK_DIR/build.log" /var/log/nvidia-test-build.log
+  tail -n 15 "$WORK_DIR/build.log" >&2
+  err "The new driver does not build for this kernel. Log: /var/log/nvidia-test-build.log"
+  ask_yn "Remove the current driver and try anyway? [y/N]:" n \
+    || die "Stopped. Your current driver was not touched."
+}
+
+check_new_driver
 
 # ---------- pre-flight: clean stale DKMS modules + apt-shipped nvidia ----
 #
@@ -261,6 +328,7 @@ log "Kernel module type: $MODULE_TYPE"
 # installed alongside a .run-installed driver. Those two compete for the
 # same /lib/modules slots and cause the same conflict on next reinstall.
 
+PURGED_PKGS=""
 clean_existing_dkms() {
   local removed_any=0
 
@@ -277,6 +345,8 @@ clean_existing_dkms() {
       # shellcheck disable=SC2086
       printf '  %s\n' $apt_pkgs >&2
       if ask_yn "Purge them now? [y/N]:" n; then
+        # shellcheck disable=SC2086
+        PURGED_PKGS=${apt_pkgs//$'\n'/ }
         # shellcheck disable=SC2086
         DEBIAN_FRONTEND=noninteractive apt-get purge -y $apt_pkgs \
           || warn "apt purge returned non-zero; continuing anyway."
@@ -349,8 +419,6 @@ clean_existing_dkms() {
   fi
 }
 
-clean_existing_dkms
-
 # ---------- prepare to install: stop the display server -------------------
 
 if [ "$SKIP_ISOLATE" -eq 0 ]; then
@@ -377,7 +445,9 @@ the running NVIDIA modules. You have three options:
         sudo reboot
 
   3. Right now, in this session, isolate to the multi-user target. Your
-     X session will close immediately.
+     desktop closes immediately, and a script started from a terminal
+     window closes with it. Nothing has been removed yet, so just log in on
+     a text console (Ctrl+Alt+F3) and run this script again.
 
 EOF
     if ask_yn "Isolate to multi-user.target now? [y/N]:" n; then
@@ -390,6 +460,9 @@ EOF
     fi
   fi
 fi
+
+# Only now, with the new driver checked and the desktop stopped, remove the old.
+clean_existing_dkms
 
 # ---------- run the NVIDIA installer --------------------------------------
 
@@ -416,6 +489,10 @@ if ! "$RUN_FILE" \
       --kernel-module-type="$MODULE_TYPE"; then
   err "NVIDIA installer reported a failure."
   err "Check /var/log/nvidia-installer.log for the cause."
+  if [ -n "$PURGED_PKGS" ]; then
+    err "To put back the Ubuntu packages removed earlier:"
+    err "    sudo apt install $PURGED_PKGS"
+  fi
   exit 1
 fi
 
