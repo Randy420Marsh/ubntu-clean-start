@@ -1,4 +1,4 @@
-# ubntu-clean-start
+# ubuntu-clean-start
 
 Tools for cleaning up old drivers, configs, and DKMS modules after a Ubuntu
 upgrade — specifically a 22.04 (jammy) → 24.04 (noble) `do-release-upgrade`
