@@ -262,7 +262,9 @@ dconf reset -f /org/gnome/shell/extensions/</pre>
     touch:</p>
 <pre>sudo ./safe_clean_nvidia.sh --dry-run</pre>
 
-    <p>Then run for real:</p>
+    <p>Then run for real, over SSH or from a text console
+    (Ctrl+Alt+F3), because it closes the desktop. It asks before removing
+    anything:</p>
 <pre>sudo ./safe_clean_nvidia.sh</pre>
 
     <p>Optional flags:</p>
@@ -276,8 +278,9 @@ dconf reset -f /org/gnome/shell/extensions/</pre>
             <code>8188eu-dkms</code>, and <code>ax88179a-dkms</code>. Only use
             this if you have confirmed you do not depend on those drivers (see
             <a href="#fixpackages">section 2</a>).</li>
-        <li><code>-y</code> / <code>--yes</code> — non-interactive; skip the
-            reboot prompt and exit. Useful for SSH automation.</li>
+        <li><code>-y</code> / <code>--yes</code> — non-interactive; asks
+            nothing and never reboots. Useful for SSH automation. Reboot
+            yourself afterwards.</li>
     </ul>
 
     <div class="warning">
@@ -607,6 +610,8 @@ sudo update-grub</pre></li>
             <code>--kernel-module-type=open</code> on Pascal / Maxwell
             / Kepler hardware (where the open modules do not work) and
             fall back to the closed modules automatically;</li>
+        <li>a check of the new driver, including a test build of its kernel
+            modules, before the driver you have now is removed;</li>
         <li>a guided step that walks you through booting to a TTY
             (section 7) before swapping out the in-use kernel modules.</li>
     </ul>

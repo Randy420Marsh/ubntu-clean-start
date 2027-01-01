@@ -31,7 +31,11 @@
 #   sudo ./safe_clean_nvidia.sh --dry-run      # show what would happen
 #   sudo ./safe_clean_nvidia.sh --restore-nouveau
 #   sudo ./safe_clean_nvidia.sh --purge-extra-dkms   # also remove WiFi/USB DKMS
-#   sudo ./safe_clean_nvidia.sh --yes          # non-interactive, no reboot prompt
+#   sudo ./safe_clean_nvidia.sh --yes          # non-interactive: no questions, never reboots
+#
+# Without --yes it asks before removing anything, and again before rebooting.
+# Removing the driver closes the desktop, so run it over SSH or from a text
+# console (Ctrl+Alt+F3), not from a terminal window on the desktop.
 #
 set -uo pipefail
 
@@ -47,7 +51,7 @@ for arg in "$@"; do
     --purge-extra-dkms)   PURGE_EXTRA_DKMS=1 ;;
     -y|--yes)             ASSUME_YES=1 ;;
     -h|--help)
-      sed -n '2,40p' "$0"
+      sed -n '2,39p' "$0"
       exit 0
       ;;
     *)
@@ -108,6 +112,23 @@ echo " Ubuntu 22.04 (jammy) + 24.04 (noble)"
 echo "===================================================="
 
 # ----------------------------------------------------------------------------
+# Ask before touching anything. --yes skips the question; without a terminal
+# to ask on, nothing is removed.
+# ----------------------------------------------------------------------------
+if [ "$DRY_RUN" -eq 0 ]; then
+  echo "This removes the NVIDIA driver, CUDA and cuDNN, and their settings."
+  if systemctl is-active --quiet graphical.target 2>/dev/null; then
+    echo "It also closes the desktop. In a terminal window on the desktop it would"
+    echo "stop halfway: use SSH or a text console (Ctrl+Alt+F3) instead."
+  fi
+  echo "Use --dry-run first to see what would be removed."
+  if ! prompt_yes_no "Remove them now? (y/N):" "n"; then
+    echo "Nothing was changed. (Use --yes to run without questions.)"
+    exit 1
+  fi
+fi
+
+# ----------------------------------------------------------------------------
 # 1. Remember which display manager (if any) was active, then stop it.
 #    On headless servers none of these exist; we simply skip.
 # ----------------------------------------------------------------------------
@@ -135,8 +156,9 @@ done
 
 # ----------------------------------------------------------------------------
 # 3. Purge NVIDIA + CUDA + cuDNN + companion libraries.
-#    All patterns are POSIX EREs; apt-get treats anything containing regex
-#    metacharacters as a regex pattern.
+#    The patterns are POSIX EREs matched against the *installed* packages.
+#    They are not handed to apt-get: it aborts, removing nothing, as soon as
+#    one pattern matches no package it knows (e.g. no CUDA repo configured).
 # ----------------------------------------------------------------------------
 echo "[3/9] Purging NVIDIA / CUDA / cuDNN packages..."
 PKG_PATTERNS=(
@@ -159,7 +181,18 @@ PKG_PATTERNS=(
   '^tensorrt.*'
   '^nccl-.*'
 )
-run apt-get purge -y "${PKG_PATTERNS[@]}" || true
+PKG_REGEX=$(IFS='|'; echo "${PKG_PATTERNS[*]}")
+mapfile -t PKGS < <(dpkg-query -W -f='${db:Status-Status} ${binary:Package}\n' 2>/dev/null \
+  | awk '$1 != "not-installed" && $1 != "config-files" {print $2}' \
+  | grep -E "$PKG_REGEX")
+if [ "${#PKGS[@]}" -eq 0 ]; then
+  echo "    (no matching packages installed)"
+elif ! run apt-get purge -y "${PKGS[@]}"; then
+  echo "Error: apt could not remove the packages, so their files were left alone." >&2
+  echo "Fix the apt error above (often: sudo apt --fix-broken install) and rerun." >&2
+  [ -n "$ACTIVE_DM" ] && systemctl start "$ACTIVE_DM"
+  exit 1
+fi
 
 # ----------------------------------------------------------------------------
 # 4. Remove apt sources and signing keys added by the CUDA / NVIDIA repos.
@@ -271,7 +304,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
   exit 0
 fi
 
-if prompt_yes_no "Reboot now to finalize changes? (y/N):" "n"; then
+if [ "$ASSUME_YES" -eq 0 ] && prompt_yes_no "Reboot now to finalize changes? (y/N):" "n"; then
   echo "Rebooting..."
   systemctl reboot
 else
